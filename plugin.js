@@ -5,7 +5,7 @@ function createPlugin(host) {
   const SCALE_WS = "ws://localhost:8080/ws/v1/scale/snapshot";
   const HYPEREX_STATUS_URL = API + "/plugins/decenthyperexplugin.reaplugin/status";
   const ID = "profilerecorder.reaplugin";
-  const PLUGIN_VERSION = "1.0.1";
+  const PLUGIN_VERSION = "1.0.2";
   const STORAGE_HISTORY_FILE = "profileRecorderHistoryV1";
   const HISTORY_FULL_SHOTS = 4;      // newest 4 full records; older ones are dropped
   const SAMPLE_CAP = 3000;           // same caps as HyperEx diagnostics
@@ -334,18 +334,20 @@ function createPlugin(host) {
       appendHistory(run);
       return;
     }
-    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false };
+    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false, timers: [] };
     state.pendingOwnership.push(entry);
+    const addTimer = (id) => { entry.timers.push(id); state.ownershipTimers.push({ entry: entry, id: id }); };
     for (const delay of OWNERSHIP_PROBES_MS) {
       const id = setTimeout(() => { probeOwnership(entry); }, delay);
-      state.ownershipTimers.push(id);
+      addTimer(id);
     }
     const timeoutId = setTimeout(() => { settleOwnership(entry, "keep", "hyperex evidence timeout"); }, OWNERSHIP_TIMEOUT_MS);
-    state.ownershipTimers.push(timeoutId);
+    addTimer(timeoutId);
   }
 
   function isHyperExTitle(title) {
-    return String(title || "").startsWith(HYPEREX_TITLE_PREFIX);
+    // 与 APK /^HyperEx/i 同口径：标题前缀不区分大小写（2026-11-26 B4）。
+    return String(title || "").toLowerCase().startsWith(HYPEREX_TITLE_PREFIX.toLowerCase());
   }
 
   // HyperEx stamps startedAt at confirmed pour (preinfusion/pouring), which can be
@@ -381,6 +383,9 @@ function createPlugin(host) {
   function settleOwnership(entry, decision, reason) {
     if (entry.settled) return;
     entry.settled = true;
+    for (const id of entry.timers) clearTimeout(id);
+    entry.timers = [];
+    state.ownershipTimers = state.ownershipTimers.filter(t => t.entry !== entry);
     state.pendingOwnership = state.pendingOwnership.filter(x => x !== entry);
     if (decision === "drop") {
       log("Dropped " + entry.run.runId + ": already recorded by " + reason);
@@ -558,8 +563,9 @@ function createPlugin(host) {
   }
 
   function clearAllTimers() {
-    for (const id of state.ownershipTimers) clearTimeout(id);
+    for (const t of state.ownershipTimers) clearTimeout(t.id);
     state.ownershipTimers = [];
+    for (const e of state.pendingOwnership) if (Array.isArray(e.timers)) e.timers = [];
     if (state.writeTimer !== null) { clearTimeout(state.writeTimer); state.writeTimer = null; }
   }
 

@@ -19,6 +19,8 @@
 标题不带该前缀的杯（如拉杆曲线）HyperEx 根本不会记录，本插件**杯一结束立即保留**，
 不跑任何探针、不查 HyperEx 状态——非 HyperEx 杯落盘从 12 s 缩到 ~0 s。
 
+（v1.0.2 起该前缀匹配不区分大小写：小写 `hyperex …` 曲线也按 HyperEx 处理，只会多跑一次 12 s 探针，不会丢杯。）
+
 **复杂检查只对带前缀的杯跑**：杯结束后 2 / 5 / 8 秒各查一次 HyperEx 的 /status，
 diagnosticSummary 的 startedAt 落在本杯 espresso 窗内（允许早 2 s）且 endedAt 与本杯结束
 相差 ≤10 s → 判定 HyperEx 已记录，丢弃本插件这份。起始用「包含式」而非紧窗：HyperEx 在

@@ -300,10 +300,41 @@ test('title gate helper recognizes the fixed HyperEx prefix', () => {
   assert.equal(e.h.isHyperExTitle('HyperEx Pulse Filter'), true);
   assert.equal(e.h.isHyperExTitle('HyperEx Pulse Filter auto'), true);
   assert.equal(e.h.isHyperExTitle('HyperEx Flow Calibration'), true);
+  assert.equal(e.h.isHyperExTitle('hyperex pulse filter auto'), true);
+  assert.equal(e.h.isHyperExTitle('HYPEREX FLOW CALIBRATION'), true);
   assert.equal(e.h.isHyperExTitle('John Weiss开发的拉杆程序'), false);
   assert.equal(e.h.isHyperExTitle(''), false);
   assert.equal(e.h.isHyperExTitle(null), false);
   assert.equal(e.h.isHyperExTitle('My HyperEx Copy'), false); // prefix, not substring
+});
+
+test('three HyperEx shots settle without ownership timers accumulating', async () => {
+  const e = loaded();
+  await e.flush();
+  const entries = [];
+  for (let i = 0; i < 3; i++) {
+    const start = e.now() + i * 60000;
+    entries.push(e.shot(start, start + 30000, 'HyperEx Pulse Filter auto'));
+  }
+  assert.equal(e.s.pendingOwnership.length, 3);
+  assert.equal(e.s.ownershipTimers.length, 12); // 4 per entry: 3 probes + 1 timeout
+  for (const entry of entries) e.h.settleOwnership(entry, 'keep', 'test');
+  assert.equal(e.s.pendingOwnership.length, 0);
+  assert.equal(e.s.ownershipTimers.length, 0);
+  const leaked = [...e.timers.values()].filter(t => [2000, 5000, 8000, 12000].includes(t.ms));
+  assert.equal(leaked.length, 0, 'ownership timer leaked after settle');
+  assert.equal(e.s.historyFile.shots.length, 3);
+});
+
+test('lowercase hyperex title enters the probe path instead of immediate keep', async () => {
+  const e = loaded();
+  await e.flush();
+  const start = e.now();
+  e.shot(start, start + 30000, 'hyperex pulse filter auto');
+  assert.equal(e.s.pendingOwnership.length, 1);
+  assert.equal(e.s.historyFile.shots.length, 0);
+  e.h.settleOwnership(e.s.pendingOwnership[0], 'keep', 'test');
+  assert.equal(e.s.historyFile.shots.length, 1);
 });
 
 test('late HyperEx evidence after timeout does not duplicate or resurrect', async () => {

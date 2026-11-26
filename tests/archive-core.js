@@ -8,6 +8,31 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
   var ARRAY_KEYS = ['samples', 'rawScaleSamples', 'events'];
+  var STARTED_AT_TOLERANCE_MS = 2 * 3600 * 1000; // 真 startedAt 应在开杯后 2 h 内
+
+  function runIdMs(runId) {
+    var m = /(?:^|-)(\d{13})(?:-|$)/.exec(String(runId));
+    var n = m ? Number(m[1]) : NaN;
+    return Number.isFinite(n) && n > 1000000000000 ? n : null;
+  }
+
+  // 同 runId 的 startedAt 冲突按 runId 毫秒戳裁决：只有一侧落在开杯后 2 h 内才视为真值；
+  // 两侧都在窗内或都在窗外时保留旧值，交统计计数，不再整批抛错（存量自愈，2026-11-26）。
+  function resolveStartedAt(oldS, newS, runId) {
+    if (!oldS || !newS || oldS === newS) return { value: oldS || newS, repaired: false, ambiguous: false };
+    var ta = Date.parse(oldS), tb = Date.parse(newS);
+    if (!Number.isFinite(ta) || !Number.isFinite(tb)) {
+      throw new Error('同一 runId 的 startedAt 格式无法解析: ' + runId + ' (' + oldS + ' / ' + newS + ')');
+    }
+    if (ta === tb) return { value: oldS, repaired: false, ambiguous: false }; // ISO 尾零写法差异
+    var n = runIdMs(runId);
+    if (n === null) return { value: oldS, repaired: false, ambiguous: true };
+    var inOld = Math.abs(ta - n) <= STARTED_AT_TOLERANCE_MS;
+    var inNew = Math.abs(tb - n) <= STARTED_AT_TOLERANCE_MS;
+    if (!inOld && inNew) return { value: newS, repaired: true, ambiguous: false };
+    if (inOld && !inNew) return { value: oldS, repaired: false, ambiguous: false };
+    return { value: oldS, repaired: false, ambiguous: true };
+  }
 
   function emptyArchive() {
     return { kind: 'HyperExHistoryArchive', schema: 1, updatedAt: null, count: 0, fullRecordCount: 0, shots: [] };
@@ -30,8 +55,8 @@
 
   function shotStartedAt(shot, runId) {
     if (shot && shot.startedAt) return String(shot.startedAt);
-    var n = Number(String(runId).split('-')[0]);
-    if (Number.isFinite(n) && n > 1000000000000) return new Date(n).toISOString();
+    var n = runIdMs(runId);
+    if (n !== null) return new Date(n).toISOString();
     return null;
   }
 
@@ -107,7 +132,7 @@
 
   // 合并一份导出（或归档）进 records；返回统计。startedAt 冲突直接报错。
   function mergeExport(records, norm) {
-    var src = { format: norm.format, shots: norm.entries.length, newShots: 0, duplicates: 0, fullUpdated: 0 };
+    var src = { format: norm.format, shots: norm.entries.length, newShots: 0, duplicates: 0, fullUpdated: 0, startedAtRepaired: 0, startedAtAmbiguous: 0 };
     var fullSet = new Set();
     for (var i = 0; i < norm.entries.length; i++) {
       var shot = norm.entries[i].shot;
@@ -121,9 +146,13 @@
         src.newShots++;
       } else {
         src.duplicates++;
-        if (rec.startedAt && startedAt && rec.startedAt !== startedAt) throw new Error('同一 runId 的 startedAt 冲突: ' + runId);
-        if (!rec.startedAt && startedAt) rec.startedAt = startedAt;
+        var resolved = resolveStartedAt(rec.startedAt, startedAt, runId);
+        rec.startedAt = resolved.value;
+        if (resolved.repaired) src.startedAtRepaired++;
+        if (resolved.ambiguous) src.startedAtAmbiguous++;
         rec.summary = Object.assign({}, rec.summary, cleanSummary(shot));
+        if (resolved.value) rec.summary.startedAt = resolved.value;
+        else delete rec.summary.startedAt;
       }
       var fulls = norm.entries[i].fulls;
       for (var k = 0; k < fulls.length; k++) if (applyFull(rec, fulls[k])) fullSet.add(runId);
@@ -165,6 +194,6 @@
     return { archive: buildArchive(records, maxShots || 0), stats: { newShots: isNew ? 1 : 0 } };
   }
 
-  return { emptyArchive: emptyArchive, normalizeExport: normalizeExport, merge: merge, appendRun: appendRun, hasAnyFull: hasAnyFull, loadRecords: loadRecords, buildArchive: buildArchive };
+  return { emptyArchive: emptyArchive, normalizeExport: normalizeExport, merge: merge, appendRun: appendRun, hasAnyFull: hasAnyFull, loadRecords: loadRecords, buildArchive: buildArchive, resolveStartedAt: resolveStartedAt };
 });
 
