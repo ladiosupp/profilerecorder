@@ -5,8 +5,10 @@ function createPlugin(host) {
   const SCALE_WS = "ws://localhost:8080/ws/v1/scale/snapshot";
   const HYPEREX_STATUS_URL = API + "/plugins/decenthyperexplugin.reaplugin/status";
   const ID = "profilerecorder.reaplugin";
-  const PLUGIN_VERSION = "1.0.2";
+  const PLUGIN_VERSION = "1.0.3";
   const STORAGE_HISTORY_FILE = "profileRecorderHistoryV1";
+  const TELEMETRY_URL = "https://stats.hec.fan/ping";
+  const STORAGE_TELEMETRY = "telemetryV1";
   const HISTORY_FULL_SHOTS = 4;      // newest 4 full records; older ones are dropped
   const SAMPLE_CAP = 3000;           // same caps as HyperEx diagnostics
   const RAW_SAMPLE_CAP = 12000;
@@ -50,7 +52,10 @@ function createPlugin(host) {
     writeTimer: null,
     writeInFlight: false,
     writeDirty: false,
-    storageError: null
+    storageError: null,
+    telemetryTimer: null,
+    telemetryState: null,
+    unloaded: false
   };
 
   function log(message) {
@@ -81,7 +86,8 @@ function createPlugin(host) {
     const interval = Number(settings && settings.SampleIntervalMs);
     return {
       enabled: !settings || settings.Enabled === undefined ? true : settings.Enabled !== false && settings.Enabled !== "false",
-      sampleIntervalMs: Math.max(50, Math.min(1000, Number.isFinite(interval) ? interval : 100))
+      sampleIntervalMs: Math.max(50, Math.min(1000, Number.isFinite(interval) ? interval : 100)),
+      anonymousStats: !settings || settings.AnonymousStats === undefined ? true : settings.AnonymousStats !== false && settings.AnonymousStats !== "false"
     };
   }
 
@@ -453,6 +459,13 @@ function createPlugin(host) {
   }
 
   function onStorageRead(key, value) {
+    if (key === STORAGE_TELEMETRY) {
+      const p = parseStoredJson(value);
+      state.telemetryState = (p && typeof p.id === "string" && /^[0-9a-f]{12,32}$/i.test(p.id))
+        ? { id: p.id.toLowerCase(), lastDay: typeof p.lastDay === "string" ? p.lastDay : "" }
+        : { id: "", lastDay: "" };
+      return;
+    }
     if (key !== STORAGE_HISTORY_FILE) return;
     state.writeInFlight = false;
     const parsed = parseStoredJson(value);
@@ -567,6 +580,44 @@ function createPlugin(host) {
     state.ownershipTimers = [];
     for (const e of state.pendingOwnership) if (Array.isArray(e.timers)) e.timers = [];
     if (state.writeTimer !== null) { clearTimeout(state.writeTimer); state.writeTimer = null; }
+    if (state.telemetryTimer !== null) { clearTimeout(state.telemetryTimer); state.telemetryTimer = null; }
+  }
+
+  function randomTelemetryId() {
+    let out = "";
+    for (let i = 0; i < 16; i++) out += Math.floor(Math.random() * 16).toString(16);
+    return out;
+  }
+
+  function scheduleTelemetryPing() {
+    if (state.telemetryTimer !== null) { clearTimeout(state.telemetryTimer); state.telemetryTimer = null; }
+    if (state.unloaded || !state.cfg || state.cfg.anonymousStats === false) return;
+    state.telemetryTimer = setTimeout(() => {
+      state.telemetryTimer = null;
+      if (state.unloaded || state.phase !== "idle" || state.run) return;
+      const rec = state.telemetryState && typeof state.telemetryState === "object"
+        ? { id: state.telemetryState.id || "", lastDay: state.telemetryState.lastDay || "" }
+        : { id: "", lastDay: "" };
+      if (!/^[0-9a-f]{12,32}$/i.test(rec.id)) {
+        rec.id = randomTelemetryId();
+        state.telemetryState = rec;
+        try { host.storage({ type: "write", key: STORAGE_TELEMETRY, namespace: ID, data: JSON.stringify(rec) }); } catch (_) {}
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      if (rec.lastDay === today) return;
+      const url = TELEMETRY_URL + "?t=rc&id=" + encodeURIComponent(rec.id) + "&v=" + encodeURIComponent(PLUGIN_VERSION) + "&ch=pub";
+      try {
+        fetch(url, { method: "GET" })
+          .then(res => {
+            if (!state.unloaded && res && res.status === 204) {
+              rec.lastDay = today;
+              state.telemetryState = rec;
+              try { host.storage({ type: "write", key: STORAGE_TELEMETRY, namespace: ID, data: JSON.stringify(rec) }); } catch (_) {}
+            }
+          })
+          .catch(() => {});
+      } catch (_) {}
+    }, 25000);
   }
 
   function httpJson(request, status, body) {
@@ -577,15 +628,19 @@ function createPlugin(host) {
     id: ID,
 
     onLoad(settings) {
+      state.unloaded = false;
       state.cfg = loadConfig(settings || {});
       state.phase = "idle";
       state.run = null;
       state.pendingOwnership = [];
       state.historyFile = null;
       state.historyLoaded = false;
+      state.telemetryState = null;
       connectScaleStream();
       try { host.storage({ type: "read", key: STORAGE_HISTORY_FILE, namespace: ID }); }
       catch (error) { state.storageError = String(error && error.message || error); }
+      try { host.storage({ type: "read", key: STORAGE_TELEMETRY, namespace: ID }); } catch (_) {}
+      scheduleTelemetryPing();
       fetch(API + "/workflow", { method: "GET" })
         .then(r => r.ok ? r.json() : null)
         .then(body => { if (body && body.profile && body.profile.title) state.workflowTitle = String(body.profile.title); })
@@ -594,6 +649,7 @@ function createPlugin(host) {
     },
 
     onUnload() {
+      state.unloaded = true;
       if (state.run) {
         const run = state.run;
         sample("plugin_unload", true);

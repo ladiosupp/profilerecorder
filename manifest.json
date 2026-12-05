@@ -3,7 +3,7 @@
   "author": "ladiosupp",
   "name": "Profile Recorder",
   "description": "Records full-point curves (machine telemetry + RAW scale + state events) for every espresso shot that HyperEx Pulse Filter does NOT record. Shots whose profile title does not start with the fixed HyperEx prefix are kept immediately (HyperEx never records them). HyperEx-titled shots are matched against HyperEx diagnostic summary (start contained in the espresso window, end within 10s) and dropped on match, so sources never overlap. Keeps the newest 4 full records (new overwrites old) and serves them at /history-export in the same shape as HyperEx export, so ProfileReplayer merges both sources with runId dedup. Read-only: never writes machine state, profiles or settings.",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "apiVersion": 1,
   "permissions": [
     "log",
@@ -25,6 +25,12 @@
       "label": "Sample interval (ms)",
       "description": "Target cadence for combined machine/scale samples, same role as HyperEx DiagnosticSampleIntervalMs. Clamped 50-1000; 100 recommended.",
       "default": 100
+    },
+    "AnonymousStats": {
+      "type": "boolean",
+      "label": "匿名版本统计 · Anonymous stats",
+      "description": "每天最多发送一次匿名版本号、随机安装 ID 与国家/地区代码（不记录 IP 或任何个人/冲煮数据），用于统计装机量与版本分布。Send an anonymous daily ping (version, random ID, country code; no IP or personal/shot data).",
+      "default": true
     }
   },
   "api": [
