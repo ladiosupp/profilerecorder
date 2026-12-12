@@ -5,7 +5,7 @@ function createPlugin(host) {
   const SCALE_WS = "ws://localhost:8080/ws/v1/scale/snapshot";
   const HYPEREX_STATUS_URL = API + "/plugins/decenthyperexplugin.reaplugin/status";
   const ID = "profilerecorder.reaplugin";
-  const PLUGIN_VERSION = "1.0.3";
+  const PLUGIN_VERSION = "1.0.4";
   const STORAGE_HISTORY_FILE = "profileRecorderHistoryV1";
   const TELEMETRY_URL = "https://stats.hec.fan/ping";
   const STORAGE_TELEMETRY = "telemetryV1";
@@ -16,6 +16,9 @@ function createPlugin(host) {
   const TARE_RESET_THRESHOLD_G = 2.0;
   const OWNERSHIP_PROBES_MS = [2000, 5000, 8000];
   const OWNERSHIP_TIMEOUT_MS = 12000; // give up waiting for HyperEx evidence after this
+  const OWNERSHIP_ACTIVE_EXTEND_MAX_MS = 180000; // cap extension while HyperEx stays active (e.g. ActiveRelease:"on")
+  const WRITE_INFLIGHT_TIMEOUT_MS = 5000;
+  const TELEMETRY_INTERVAL_MS = 6 * 60 * 60 * 1000;
   const START_EARLY_TOLERANCE_MS = 2000; // HyperEx may stamp its start slightly before our espresso edge
   const END_MATCH_MS = 10000;
   const HYPEREX_TITLE_PREFIX = "HyperEx"; // HyperEx only controls/records profiles under this fixed prefix
@@ -45,16 +48,22 @@ function createPlugin(host) {
     latestRawDwDt: null,
     latestScaleAtMs: 0,
     lastSampleAtMs: 0,
+    _rawAnchorRun: null,
+    _rawAnchorWeightG: null,
+    _rawAnchorTimestampSeconds: null,
     scaleHandle: null,
+    scaleOpening: false,
     scaleConnected: false,
     scaleReconnectTimer: null,
     ownershipTimers: [],
     writeTimer: null,
     writeInFlight: false,
+    writeInFlightTimer: null,
     writeDirty: false,
     storageError: null,
     telemetryTimer: null,
     telemetryState: null,
+    telemetryLoaded: false,
     unloaded: false
   };
 
@@ -250,11 +259,23 @@ function createPlugin(host) {
       const prev = run.rawScaleSamples[run.rawScaleSamples.length - 1];
       const drop = Number(prev.weightG) - weight;
       tareReset = Number.isFinite(drop) && drop >= TARE_RESET_THRESHOLD_G;
-      const dt = Number.isFinite(timestampSeconds) && Number.isFinite(Number(prev.scaleTimestampSeconds))
-        ? timestampSeconds - Number(prev.scaleTimestampSeconds) : null;
-      if (!tareReset && Number.isFinite(dt) && dt > 0 && dt <= 10) {
-        rawDwDt = (weight - Number(prev.weightG)) / dt;
+      const hasAnchor = state._rawAnchorRun === run && Number.isFinite(state._rawAnchorWeightG) && Number.isFinite(state._rawAnchorTimestampSeconds);
+      const anchorWeight = hasAnchor ? state._rawAnchorWeightG : Number(prev.weightG);
+      const anchorTs = hasAnchor ? state._rawAnchorTimestampSeconds : Number(prev.scaleTimestampSeconds);
+      const dt = Number.isFinite(timestampSeconds) && Number.isFinite(anchorTs)
+        ? timestampSeconds - anchorTs : null;
+      if (!tareReset && Number.isFinite(dt) && dt >= 0.03 && dt <= 10 && Number.isFinite(anchorWeight)) {
+        rawDwDt = (weight - anchorWeight) / dt;
       }
+      if (!hasAnchor || tareReset || dt === null || dt < 0 || dt >= 0.03) {
+        state._rawAnchorRun = run;
+        state._rawAnchorWeightG = weight;
+        state._rawAnchorTimestampSeconds = Number.isFinite(timestampSeconds) ? timestampSeconds : null;
+      }
+    } else if (run) {
+      state._rawAnchorRun = run;
+      state._rawAnchorWeightG = weight;
+      state._rawAnchorTimestampSeconds = Number.isFinite(timestampSeconds) ? timestampSeconds : null;
     }
     state.latestRawDwDt = Number.isFinite(rawDwDt) ? rawDwDt : null;
     if (!run || !state.cfg.enabled) return;
@@ -332,6 +353,31 @@ function createPlugin(host) {
 
   // ---- ownership: drop runs that HyperEx already recorded ----
 
+  function addOwnershipTimer(entry, fn, delayMs) {
+    const id = setTimeout(() => {
+      entry.timers = entry.timers.filter(x => x !== id);
+      state.ownershipTimers = state.ownershipTimers.filter(t => t.id !== id);
+      fn();
+    }, delayMs);
+    entry.timers.push(id);
+    state.ownershipTimers.push({ entry: entry, id: id });
+    return id;
+  }
+
+  function scheduleOwnershipTimeout(entry) {
+    if (entry.timeoutId !== null && entry.timeoutId !== undefined) {
+      clearTimeout(entry.timeoutId);
+      entry.timers = entry.timers.filter(x => x !== entry.timeoutId);
+      state.ownershipTimers = state.ownershipTimers.filter(t => t.id !== entry.timeoutId);
+      entry.timeoutId = null;
+    }
+    const waitMs = Math.max(0, entry.deadlineMs - Date.now());
+    entry.timeoutId = addOwnershipTimer(entry, () => {
+      entry.timeoutId = null;
+      settleOwnership(entry, "keep", "hyperex evidence timeout");
+    }, waitMs);
+  }
+
   function queueOwnership(run) {
     // Title gate: HyperEx only records profiles whose title carries its fixed
     // prefix, so any other profile is ours to keep immediately — no probes.
@@ -340,15 +386,12 @@ function createPlugin(host) {
       appendHistory(run);
       return;
     }
-    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false, timers: [] };
+    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false, timers: [], timeoutId: null };
     state.pendingOwnership.push(entry);
-    const addTimer = (id) => { entry.timers.push(id); state.ownershipTimers.push({ entry: entry, id: id }); };
     for (const delay of OWNERSHIP_PROBES_MS) {
-      const id = setTimeout(() => { probeOwnership(entry); }, delay);
-      addTimer(id);
+      addOwnershipTimer(entry, () => { probeOwnership(entry); }, delay);
     }
-    const timeoutId = setTimeout(() => { settleOwnership(entry, "keep", "hyperex evidence timeout"); }, OWNERSHIP_TIMEOUT_MS);
-    addTimer(timeoutId);
+    scheduleOwnershipTimeout(entry);
   }
 
   function isHyperExTitle(title) {
@@ -356,31 +399,36 @@ function createPlugin(host) {
     return String(title || "").toLowerCase().startsWith(HYPEREX_TITLE_PREFIX.toLowerCase());
   }
 
-  // HyperEx stamps startedAt at confirmed pour (preinfusion/pouring), which can be
-  // many seconds after the espresso edge (preparingForShot preheat). Containment,
-  // not a tight start window: its start must fall inside our espresso window and
-  // its end must align with ours.
+  // Containment/overlap matching: covers both long-preheat single-segment shots
+  // and ActiveRelease:"on" multi-segment shots (S1 and S2+S3 inside [hStart, hEnd]).
   function hyperexMatches(summary, run) {
     if (!summary || !summary.runId) return false;
     const hStart = Date.parse(summary.startedAt || "");
     const hEnd = Date.parse(summary.endedAt || "");
-    if (!Number.isFinite(hStart) || !Number.isFinite(hEnd)) return false;
-    return hStart >= run.startedAtMs - START_EARLY_TOLERANCE_MS && hStart <= run.endedAtMs && Math.abs(hEnd - run.endedAtMs) <= END_MATCH_MS;
+    if (!Number.isFinite(hStart) || !Number.isFinite(hEnd) || hEnd < hStart) return false;
+    return hStart <= run.endedAtMs && hEnd >= run.startedAtMs - START_EARLY_TOLERANCE_MS && run.endedAtMs <= hEnd + END_MATCH_MS;
   }
 
   async function probeOwnership(entry) {
-    if (entry.settled) return;
+    if (entry.settled || state.unloaded) return;
     let summary = null;
+    let hyperexActive = false;
     try {
       const response = await fetch(HYPEREX_STATUS_URL, { method: "GET" });
       if (response.ok) {
         const body = await response.json();
         summary = body && body.diagnosticSummary || null;
+        if (body && typeof body.phase === "string" && body.phase !== "idle") hyperexActive = true;
       }
     } catch (_) { /* HyperEx absent or unreachable: keep our record */ }
-    if (entry.settled) return;
+    if (entry.settled || state.unloaded) return;
     if (hyperexMatches(summary, entry.run)) {
       settleOwnership(entry, "drop", "hyperex run " + summary.runId);
+    } else if (hyperexActive && Date.now() < entry.run.endedAtMs + OWNERSHIP_ACTIVE_EXTEND_MAX_MS) {
+      // HyperEx is still mid-sequence (e.g. ActiveRelease:"on" soak/wait/S2+S3): defer settlement.
+      entry.deadlineMs = Math.min(entry.run.endedAtMs + OWNERSHIP_ACTIVE_EXTEND_MAX_MS, Date.now() + OWNERSHIP_TIMEOUT_MS);
+      scheduleOwnershipTimeout(entry);
+      addOwnershipTimer(entry, () => { probeOwnership(entry); }, 3000);
     } else if (Date.now() >= entry.deadlineMs) {
       settleOwnership(entry, "keep", "no matching hyperex run");
     }
@@ -445,13 +493,22 @@ function createPlugin(host) {
   }
 
   function persistHistory() {
-    if (state.writeInFlight || !state.writeDirty || !state.historyFile) return;
+    if (!state.historyLoaded || state.writeInFlight || !state.writeDirty || !state.historyFile) return;
     state.writeInFlight = true;
     state.writeDirty = false;
+    if (state.writeInFlightTimer !== null) { clearTimeout(state.writeInFlightTimer); state.writeInFlightTimer = null; }
+    state.writeInFlightTimer = setTimeout(() => {
+      state.writeInFlightTimer = null;
+      if (!state.writeInFlight) return;
+      state.writeInFlight = false;
+      log("History storage readback timed out; releasing write lock.");
+      if (!state.unloaded && state.writeDirty) scheduleWrite();
+    }, WRITE_INFLIGHT_TIMEOUT_MS);
     try {
       host.storage({ type: "write", key: STORAGE_HISTORY_FILE, namespace: ID, data: JSON.stringify(state.historyFile) });
       host.storage({ type: "read", key: STORAGE_HISTORY_FILE, namespace: ID });
     } catch (error) {
+      if (state.writeInFlightTimer !== null) { clearTimeout(state.writeInFlightTimer); state.writeInFlightTimer = null; }
       state.storageError = String(error && error.message || error);
       state.writeInFlight = false;
       log("History write failed: " + state.storageError);
@@ -464,9 +521,11 @@ function createPlugin(host) {
       state.telemetryState = (p && typeof p.id === "string" && /^[0-9a-f]{12,32}$/i.test(p.id))
         ? { id: p.id.toLowerCase(), lastDay: typeof p.lastDay === "string" ? p.lastDay : "" }
         : { id: "", lastDay: "" };
+      state.telemetryLoaded = true;
       return;
     }
     if (key !== STORAGE_HISTORY_FILE) return;
+    if (state.writeInFlightTimer !== null) { clearTimeout(state.writeInFlightTimer); state.writeInFlightTimer = null; }
     state.writeInFlight = false;
     const parsed = parseStoredJson(value);
     if (parsed && parsed.kind === "ProfileRecorderHistory" && Array.isArray(parsed.shots)) {
@@ -481,11 +540,11 @@ function createPlugin(host) {
       trimHistory(state.historyFile);
       state.historyLoaded = true;
       state.storageError = null;
-      if (state.writeDirty) scheduleWrite();
     } else {
       if (!state.historyFile) state.historyFile = emptyHistory();
       state.historyLoaded = true;
     }
+    if (!state.unloaded && state.writeDirty) scheduleWrite();
   }
 
   function historyExportPayload() {
@@ -524,15 +583,17 @@ function createPlugin(host) {
   // ---- scale websocket ----
 
   function scheduleScaleReconnect(delayMs) {
+    if (state.unloaded) return;
     if (state.scaleReconnectTimer !== null) clearTimeout(state.scaleReconnectTimer);
     state.scaleReconnectTimer = setTimeout(() => {
       state.scaleReconnectTimer = null;
+      if (state.unloaded) return;
       connectScaleStream();
     }, Math.max(250, delayMs || 1000));
   }
 
   function handleScaleTransportEvent(evt) {
-    if (!evt) return;
+    if (!evt || state.unloaded) return;
     if (evt.type === "data") {
       try {
         const payload = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
@@ -543,31 +604,41 @@ function createPlugin(host) {
       return;
     }
     if (evt.type === "close" || evt.type === "error") {
+      state.scaleOpening = false;
       state.scaleConnected = false;
       state.scaleHandle = null;
-      scheduleScaleReconnect(1000);
+      if (!state.unloaded) scheduleScaleReconnect(1000);
     }
   }
 
   function connectScaleStream() {
-    if (state.scaleHandle !== null) return;
+    if (state.unloaded || state.scaleHandle !== null || state.scaleOpening) return;
     if (state.scaleReconnectTimer !== null) { clearTimeout(state.scaleReconnectTimer); state.scaleReconnectTimer = null; }
+    state.scaleOpening = true;
     host.transport.open({ kind: "websocket", url: SCALE_WS })
       .then((opened) => {
+        state.scaleOpening = false;
         if (!opened || !opened.handle) throw new Error("scale websocket opened without a handle");
+        if (state.unloaded) {
+          host.transport.close(opened.handle).catch(() => {});
+          return;
+        }
         state.scaleHandle = opened.handle;
         host.transport.onEvent(opened.handle, handleScaleTransportEvent);
         log("Connected to Decaid scale snapshot stream.");
       })
       .catch((error) => {
+        state.scaleOpening = false;
         state.scaleHandle = null;
         state.scaleConnected = false;
+        if (state.unloaded) return;
         log("Scale stream connection failed: " + (error.message || error) + "; retrying.");
         scheduleScaleReconnect(1000);
       });
   }
 
   function closeScaleStream() {
+    state.scaleOpening = false;
     if (state.scaleReconnectTimer !== null) { clearTimeout(state.scaleReconnectTimer); state.scaleReconnectTimer = null; }
     const handle = state.scaleHandle;
     state.scaleHandle = null;
@@ -580,6 +651,7 @@ function createPlugin(host) {
     state.ownershipTimers = [];
     for (const e of state.pendingOwnership) if (Array.isArray(e.timers)) e.timers = [];
     if (state.writeTimer !== null) { clearTimeout(state.writeTimer); state.writeTimer = null; }
+    if (state.writeInFlightTimer !== null) { clearTimeout(state.writeInFlightTimer); state.writeInFlightTimer = null; }
     if (state.telemetryTimer !== null) { clearTimeout(state.telemetryTimer); state.telemetryTimer = null; }
   }
 
@@ -589,12 +661,20 @@ function createPlugin(host) {
     return out;
   }
 
-  function scheduleTelemetryPing() {
+  function scheduleTelemetryPing(delayMs) {
     if (state.telemetryTimer !== null) { clearTimeout(state.telemetryTimer); state.telemetryTimer = null; }
     if (state.unloaded || !state.cfg || state.cfg.anonymousStats === false) return;
     state.telemetryTimer = setTimeout(() => {
       state.telemetryTimer = null;
-      if (state.unloaded || state.phase !== "idle" || state.run) return;
+      if (state.unloaded || !state.cfg || state.cfg.anonymousStats === false) return;
+      if (!state.telemetryLoaded) {
+        scheduleTelemetryPing(5000);
+        return;
+      }
+      if (state.phase !== "idle" || state.run) {
+        scheduleTelemetryPing(60000);
+        return;
+      }
       const rec = state.telemetryState && typeof state.telemetryState === "object"
         ? { id: state.telemetryState.id || "", lastDay: state.telemetryState.lastDay || "" }
         : { id: "", lastDay: "" };
@@ -604,20 +684,22 @@ function createPlugin(host) {
         try { host.storage({ type: "write", key: STORAGE_TELEMETRY, namespace: ID, data: JSON.stringify(rec) }); } catch (_) {}
       }
       const today = new Date().toISOString().slice(0, 10);
-      if (rec.lastDay === today) return;
-      const url = TELEMETRY_URL + "?t=rc&id=" + encodeURIComponent(rec.id) + "&v=" + encodeURIComponent(PLUGIN_VERSION) + "&ch=pub";
-      try {
-        fetch(url, { method: "GET" })
-          .then(res => {
-            if (!state.unloaded && res && res.status === 204) {
-              rec.lastDay = today;
-              state.telemetryState = rec;
-              try { host.storage({ type: "write", key: STORAGE_TELEMETRY, namespace: ID, data: JSON.stringify(rec) }); } catch (_) {}
-            }
-          })
-          .catch(() => {});
-      } catch (_) {}
-    }, 25000);
+      if (rec.lastDay !== today) {
+        const url = TELEMETRY_URL + "?t=rc&id=" + encodeURIComponent(rec.id) + "&v=" + encodeURIComponent(PLUGIN_VERSION) + "&ch=pub";
+        try {
+          fetch(url, { method: "GET" })
+            .then(res => {
+              if (!state.unloaded && res && res.status === 204) {
+                rec.lastDay = today;
+                state.telemetryState = rec;
+                try { host.storage({ type: "write", key: STORAGE_TELEMETRY, namespace: ID, data: JSON.stringify(rec) }); } catch (_) {}
+              }
+            })
+            .catch(() => {});
+        } catch (_) {}
+      }
+      scheduleTelemetryPing(TELEMETRY_INTERVAL_MS);
+    }, delayMs !== undefined ? delayMs : 25000);
   }
 
   function httpJson(request, status, body) {
@@ -635,7 +717,13 @@ function createPlugin(host) {
       state.pendingOwnership = [];
       state.historyFile = null;
       state.historyLoaded = false;
+      state.writeInFlight = false;
+      state.writeDirty = false;
       state.telemetryState = null;
+      state.telemetryLoaded = false;
+      state._rawAnchorRun = null;
+      state._rawAnchorWeightG = null;
+      state._rawAnchorTimestampSeconds = null;
       connectScaleStream();
       try { host.storage({ type: "read", key: STORAGE_HISTORY_FILE, namespace: ID }); }
       catch (error) { state.storageError = String(error && error.message || error); }
@@ -666,7 +754,7 @@ function createPlugin(host) {
       state.pendingOwnership = [];
       clearAllTimers();
       closeScaleStream();
-      if (state.writeDirty && state.historyFile) {
+      if (state.writeDirty && state.historyFile && state.historyLoaded) {
         try { host.storage({ type: "write", key: STORAGE_HISTORY_FILE, namespace: ID, data: JSON.stringify(state.historyFile) }); } catch (_) {}
         state.writeDirty = false;
       }

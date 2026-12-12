@@ -241,16 +241,18 @@ test('non-matching HyperEx summary (different cup) keeps the run', async () => {
   assert.equal(e.s.historyFile.shots.length, 1);
 });
 
-test('match windows: start containment (preheat-safe), end ±10s', () => {
+test('match windows: containment covers preheat and ActiveRelease:on segments; disjoint cups rejected', () => {
   const e = setup();
   const run = { startedAtMs: 1000000, endedAtMs: 1030000 };
   const sum = (s, en) => ({ runId: 'x', startedAt: new Date(s).toISOString(), endedAt: new Date(en).toISOString() });
   assert.equal(e.h.hyperexMatches(sum(1004999, 1039999), run), true);
   assert.equal(e.h.hyperexMatches(sum(1005001, 1030000), run), true); // long preheat: pour confirmed 5s after espresso edge
   assert.equal(e.h.hyperexMatches(sum(1029999, 1030000), run), true); // pour confirmed near the end still matches
-  assert.equal(e.h.hyperexMatches(sum(997999, 1030000), run), false); // earlier than 2s tolerance
-  assert.equal(e.h.hyperexMatches(sum(1030001, 1030000), run), false); // starts after our window ended
-  assert.equal(e.h.hyperexMatches(sum(1000000, 1040001), run), false); // end outside ±10s
+  assert.equal(e.h.hyperexMatches(sum(980000, 1030000), run), true); // ActiveRelease:on S2+S3 inside HyperEx [hStart, hEnd]
+  assert.equal(e.h.hyperexMatches(sum(1000000, 1060000), run), true); // ActiveRelease:on S1 inside HyperEx [hStart, hEnd]
+  assert.equal(e.h.hyperexMatches(sum(950000, 995000), run), false); // earlier disjoint cup
+  assert.equal(e.h.hyperexMatches(sum(1030001, 1060000), run), false); // starts after our window ended
+  assert.equal(e.h.hyperexMatches(sum(1000000, 1019999), run), false); // HyperEx ended >10s before run ended
   assert.equal(e.h.hyperexMatches(null, run), false);
   assert.equal(e.h.hyperexMatches({ runId: 'x' }, run), false);
 });
@@ -529,6 +531,69 @@ test('scale status frames do not create samples', async () => {
   e.scaleData({ status: 'disconnected' });
   assert.equal(e.s.run.rawScaleSamples.length, before);
   assert.equal(e.s.scaleConnected, false);
+});
+
+test('Audit #11: ActiveRelease:on defers ownership while HyperEx phase !== idle and drops both S1 and S2+S3', async () => {
+  const e = loaded({ workflowTitle: 'HyperEx Pulse Filter' });
+  await e.flush();
+  const t0 = e.now();
+  const s1Entry = e.shot(t0, t0 + 6000, 'HyperEx Pulse Filter');
+  // HyperEx is still in soak/restart_wait -> probe extends deadline instead of keeping S1
+  e.mock.hyperexStatus = { phase: 'soak', diagnosticSummary: null };
+  e.advance(5000);
+  await e.h.probeOwnership(s1Entry);
+  assert.equal(s1Entry.settled, false, 'S1 must stay pending while HyperEx phase !== idle');
+  assert(s1Entry.deadlineMs > t0 + 18000, 'deadline extended past initial 12s');
+  // S2+S3 runs from t0+20s to t0+45s, then HyperEx finishes with full [t0+1s, t0+45.5s]
+  const s2Entry = e.shot(t0 + 20000, t0 + 45000, 'HyperEx Pulse Filter');
+  e.mock.hyperexStatus = { phase: 'idle', diagnosticSummary: { runId: 'hx-on-1', startedAt: new Date(t0 + 1000).toISOString(), endedAt: new Date(t0 + 45500).toISOString() } };
+  await e.h.probeOwnership(s1Entry);
+  await e.h.probeOwnership(s2Entry);
+  assert.equal(s1Entry.settled, true);
+  assert.equal(s2Entry.settled, true);
+  assert.equal(e.s.historyFile.shots.length, 0, 'both S1 and S2+S3 fragments dropped');
+});
+
+test('Audit #12: persistHistory waits for historyLoaded and writeInFlight watchdog recovers after timeout', async () => {
+  const e = setup();
+  e.plugin.onLoad({});
+  await e.flush();
+  // Before initial read completes, appendHistory must NOT overwrite disk
+  const start = e.now();
+  const entry = e.shot(start, start + 10000, 'Non-HX');
+  assert.equal(e.s.historyLoaded, false);
+  e.runAll();
+  assert.equal(e.storage.profileRecorderHistoryV1, undefined, 'must not write before historyLoaded');
+  // Once initial empty read arrives, writeDirty flushes cleanly
+  e.deliverReads();
+  assert.equal(e.s.historyLoaded, true);
+  assert(e.s.writeTimer !== null, 'else branch schedules pending write');
+  e.run(e.s.writeTimer);
+  assert.equal(e.s.writeInFlight, true);
+  assert(e.s.writeInFlightTimer !== null, 'watchdog armed');
+  // Simulate lost readback -> watchdog releases writeInFlight
+  e.run(e.s.writeInFlightTimer);
+  assert.equal(e.s.writeInFlight, false, 'watchdog released stuck writeInFlight');
+});
+
+test('Audit #51: unload prevents zombie WS reconnect and 0.03s anchor suppresses BLE burst spikes', async () => {
+  const e = loaded();
+  await e.flush();
+  e.espresso();
+  const t0 = e.now() / 1000;
+  e.scaleData({ weight: 10.0, weightFlow: 2, timestamp: t0 });
+  // 2ms BLE burst packet (+0.5g in 0.002s would be 250 g/s without 0.03s anchor)
+  e.scaleData({ weight: 10.5, weightFlow: 2, timestamp: t0 + 0.002 });
+  let raw = e.s.run.rawScaleSamples;
+  assert.equal(raw[raw.length - 1].rawDwDtGS, null, 'burst dt < 0.03s must not produce spike');
+  // Next packet at +0.05s from anchor computes sane slope from 10.0g -> 10.6g over 0.05s = 12 g/s
+  e.scaleData({ weight: 10.6, weightFlow: 2, timestamp: t0 + 0.05 });
+  raw = e.s.run.rawScaleSamples;
+  assert.equal(raw[raw.length - 1].rawDwDtGS, 12);
+  // Unload then simulate late close event: must NOT schedule reconnect
+  e.plugin.onUnload();
+  e.mock.scaleListener({ type: 'close' });
+  assert.equal(e.s.scaleReconnectTimer, null, 'no zombie reconnect timer after unload');
 });
 
 (async () => {
