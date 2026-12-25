@@ -501,13 +501,31 @@ test('unload finalizes current run and keeps pending ownership runs', async () =
   await e.flush();
   const start = e.now();
   const entry = e.shot(start, start + 30000); // pending ownership
-  e.espresso(); // second run in progress
+  e.mock.workflowTitle = 'John Weiss开发的拉杆程序';
+  e.event('workflowUpdated', { profile: { title: e.mock.workflowTitle } });
+  e.espresso(); // second non-HyperEx run in progress
   e.advance(1000);
   e.plugin.onUnload();
   assert.equal(e.s.run, null);
   assert.equal(e.s.pendingOwnership.length, 0);
   assert.equal(e.s.historyFile.shots.length, 2);
   assert(e.s.historyFile.shots.some(x => x.result === 'interrupted: plugin unloaded'));
+  assert.equal(e.s.scaleHandle, null);
+  assert.equal(e.timers.size, 0);
+});
+
+test('unload skips current HyperEx run while keeping pending ownership runs', async () => {
+  const e = loaded();
+  await e.flush();
+  const start = e.now();
+  e.shot(start, start + 30000); // pending HyperEx ownership entry
+  e.espresso(); // current HyperEx run is not written on unload
+  e.advance(1000);
+  e.plugin.onUnload();
+  assert.equal(e.s.run, null);
+  assert.equal(e.s.pendingOwnership.length, 0);
+  assert.equal(e.s.historyFile.shots.length, 1);
+  assert(!e.s.historyFile.shots.some(x => x.result === 'interrupted: plugin unloaded'));
   assert.equal(e.s.scaleHandle, null);
   assert.equal(e.timers.size, 0);
 });

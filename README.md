@@ -1,5 +1,7 @@
 # Profile Recorder
 
+**1.0.5（2026-12-26）**：ownership 轮询定时器改为单槽去重并在清理时复位；scale WebSocket 事件按句柄隔离，忽略旧句柄事件并对 error 主动关闭；卸载时跳过 HyperEx 标题的进行中杯，避免误写入历史。仍为只读，不改变历史数据结构。
+
 记录 **HyperEx Pulse Filter 不记录的每一杯萃取**的全点曲线（机器遥测 + RAW 秤 + 状态事件），
 供 ProfileReplayer App / PC 仿真台回放。HyperEx 介入的杯（含校准）仍走 HyperEx 自己的记录，
 本插件只保留其余杯——**源头不重叠**。

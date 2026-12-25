@@ -5,7 +5,7 @@ function createPlugin(host) {
   const SCALE_WS = "ws://localhost:8080/ws/v1/scale/snapshot";
   const HYPEREX_STATUS_URL = API + "/plugins/decenthyperexplugin.reaplugin/status";
   const ID = "profilerecorder.reaplugin";
-  const PLUGIN_VERSION = "1.0.4";
+  const PLUGIN_VERSION = "1.0.5";
   const STORAGE_HISTORY_FILE = "profileRecorderHistoryV1";
   const TELEMETRY_URL = "https://stats.hec.fan/ping";
   const STORAGE_TELEMETRY = "telemetryV1";
@@ -386,7 +386,7 @@ function createPlugin(host) {
       appendHistory(run);
       return;
     }
-    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false, timers: [], timeoutId: null };
+    const entry = { run, deadlineMs: Date.now() + OWNERSHIP_TIMEOUT_MS, settled: false, timers: [], timeoutId: null, pollTimer: null };
     state.pendingOwnership.push(entry);
     for (const delay of OWNERSHIP_PROBES_MS) {
       addOwnershipTimer(entry, () => { probeOwnership(entry); }, delay);
@@ -428,7 +428,13 @@ function createPlugin(host) {
       // HyperEx is still mid-sequence (e.g. ActiveRelease:"on" soak/wait/S2+S3): defer settlement.
       entry.deadlineMs = Math.min(entry.run.endedAtMs + OWNERSHIP_ACTIVE_EXTEND_MAX_MS, Date.now() + OWNERSHIP_TIMEOUT_MS);
       scheduleOwnershipTimeout(entry);
-      addOwnershipTimer(entry, () => { probeOwnership(entry); }, 3000);
+      if (entry.pollTimer !== null) {
+        clearTimeout(entry.pollTimer);
+        entry.timers = entry.timers.filter(x => x !== entry.pollTimer);
+        state.ownershipTimers = state.ownershipTimers.filter(t => t.id !== entry.pollTimer);
+        entry.pollTimer = null;
+      }
+      entry.pollTimer = addOwnershipTimer(entry, () => { entry.pollTimer = null; probeOwnership(entry); }, 3000);
     } else if (Date.now() >= entry.deadlineMs) {
       settleOwnership(entry, "keep", "no matching hyperex run");
     }
@@ -439,6 +445,7 @@ function createPlugin(host) {
     entry.settled = true;
     for (const id of entry.timers) clearTimeout(id);
     entry.timers = [];
+    entry.pollTimer = null;
     state.ownershipTimers = state.ownershipTimers.filter(t => t.entry !== entry);
     state.pendingOwnership = state.pendingOwnership.filter(x => x !== entry);
     if (decision === "drop") {
@@ -592,8 +599,8 @@ function createPlugin(host) {
     }, Math.max(250, delayMs || 1000));
   }
 
-  function handleScaleTransportEvent(evt) {
-    if (!evt || state.unloaded) return;
+  function handleScaleTransportEvent(handle, evt) {
+    if (!evt || state.unloaded || handle !== state.scaleHandle) return;
     if (evt.type === "data") {
       try {
         const payload = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
@@ -606,6 +613,7 @@ function createPlugin(host) {
     if (evt.type === "close" || evt.type === "error") {
       state.scaleOpening = false;
       state.scaleConnected = false;
+      if (evt.type === "error") host.transport.close(handle).catch(() => {});
       state.scaleHandle = null;
       if (!state.unloaded) scheduleScaleReconnect(1000);
     }
@@ -619,12 +627,12 @@ function createPlugin(host) {
       .then((opened) => {
         state.scaleOpening = false;
         if (!opened || !opened.handle) throw new Error("scale websocket opened without a handle");
-        if (state.unloaded) {
+        if (state.unloaded || state.scaleHandle !== null) {
           host.transport.close(opened.handle).catch(() => {});
           return;
         }
         state.scaleHandle = opened.handle;
-        host.transport.onEvent(opened.handle, handleScaleTransportEvent);
+        host.transport.onEvent(opened.handle, (evt) => handleScaleTransportEvent(opened.handle, evt));
         log("Connected to Decaid scale snapshot stream.");
       })
       .catch((error) => {
@@ -649,7 +657,7 @@ function createPlugin(host) {
   function clearAllTimers() {
     for (const t of state.ownershipTimers) clearTimeout(t.id);
     state.ownershipTimers = [];
-    for (const e of state.pendingOwnership) if (Array.isArray(e.timers)) e.timers = [];
+    for (const e of state.pendingOwnership) { if (Array.isArray(e.timers)) e.timers = []; e.pollTimer = null; }
     if (state.writeTimer !== null) { clearTimeout(state.writeTimer); state.writeTimer = null; }
     if (state.writeInFlightTimer !== null) { clearTimeout(state.writeInFlightTimer); state.writeInFlightTimer = null; }
     if (state.telemetryTimer !== null) { clearTimeout(state.telemetryTimer); state.telemetryTimer = null; }
@@ -745,7 +753,7 @@ function createPlugin(host) {
         run.endedAtMs = Date.now();
         run.result = "interrupted: plugin unloaded";
         state.run = null;
-        appendHistory(run);
+        if (!isHyperExTitle(run.profileTitle)) appendHistory(run);
       }
       // Pending ownership checks cannot run after unload; keep those runs rather than lose them.
       for (const entry of state.pendingOwnership) {
